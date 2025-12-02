@@ -1,0 +1,180 @@
+<!-- web_ui/static/index.html
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Attendance — Admin</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <style>
+    body { font-family: Arial, Helvetica, sans-serif; margin: 12px; background:#f7f8fb; color:#222 }
+    header { display:flex; align-items:center; gap:12px; margin-bottom:12px }
+    h1 { margin:0; font-size:18px }
+    .controls { display:flex; gap:8px; align-items:center; margin-bottom:12px; flex-wrap:wrap }
+    input, select, button { padding:6px 8px; font-size:14px }
+    table { border-collapse:collapse; width:100%; background:#fff; box-shadow:0 1px 2px rgba(0,0,0,0.05) }
+    th, td { border-bottom:1px solid #eee; padding:8px; text-align:left }
+    th { background:#fafafa; font-weight:600; font-size:13px }
+    img.thumb { height:48px; border-radius:4px; object-fit:cover }
+    .pager { margin-top:8px; display:flex; gap:6px; align-items:center }
+    .small { font-size:13px; color:#666 }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Attendance Admin</h1>
+    <div class="small">— Live read-only view of <code>face_recognition.db</code></div>
+  </header>
+
+  <div class="controls">
+    <label>Date: <input type="date" id="fdate"></label>
+    <label>Name: <input type="text" id="fname" placeholder="partial name"></label>
+    <button id="btn-filter">Filter</button>
+    <button id="btn-export">Export CSV</button>
+    <select id="perpage"><option>25</option><option>50</option><option>100</option></select>
+  </div>
+
+  <div id="stats" class="small"></div>
+
+  <table id="tbl">
+    <thead>
+      <tr>
+        <th>ID</th><th>Name</th><th>Date</th><th>Time</th><th>Photo</th><th>Status</th>
+      </tr>
+    </thead>
+    <tbody></tbody>
+  </table>
+
+  <div class="pager">
+    <button id="prev">Prev</button>
+    <button id="next">Next</button>
+    <div class="small" id="pageinfo"></div>
+  </div>
+
+<script>
+const apiBase = "";
+
+let page = 1;
+let per_page = 50;
+
+document.getElementById("perpage").value = "50";
+document.getElementById("perpage").addEventListener("change", (e)=>{
+  per_page = parseInt(e.target.value||50);
+  page = 1;
+  fetchAndRender();
+});
+
+document.getElementById("btn-filter").addEventListener("click", ()=>{ page=1; fetchAndRender() });
+document.getElementById("prev").addEventListener("click", ()=>{ if(page>1){ page--; fetchAndRender(); }});
+document.getElementById("next").addEventListener("click", ()=>{ page++; fetchAndRender(); });
+document.getElementById("btn-export").addEventListener("click", exportCSV);
+
+function currentFilters(){
+  const name = document.getElementById("fname").value.trim();
+  const date = document.getElementById("fdate").value;
+  const params = new URLSearchParams();
+  params.set("page", page);
+  params.set("per_page", per_page);
+  if(name) params.set("name", name);
+  if(date) params.set("date", date);
+  return params;
+}
+
+async function fetchAndRender(){
+  const params = currentFilters();
+  const url = "/api/attendance?"+params.toString();
+  const resp = await fetch(url);
+  if(!resp.ok){ alert("Failed to load data"); return; }
+  const j = await resp.json();
+  const tbody = document.querySelector("#tbl tbody");
+  tbody.innerHTML = "";
+  for(let r of j.rows){
+    const tr = document.createElement("tr");
+    const imgtd = document.createElement("td");
+    const imgwrap = document.createElement("div");
+    if(r.image_path){
+      const filename = encodeURIComponent(r.image_path.split("/").pop());
+      const img = document.createElement("img");
+      img.className = "thumb";
+      img.src = "/images/" + filename;
+      img.alt = r.name;
+      img.addEventListener("click", ()=> window.open("/images/"+filename, "_blank"));
+      imgtd.appendChild(img);
+    } else {
+      imgtd.textContent = "-";
+    }
+    tr.innerHTML = `<td>${r.id}</td><td>${escapeHtml(r.name)}</td><td>${r.date}</td><td>${r.time}</td>`;
+    tr.appendChild(imgtd);
+    const statusTd = document.createElement("td");
+    statusTd.textContent = r.status || "";
+    tr.appendChild(statusTd);
+    tbody.appendChild(tr);
+  }
+
+  const pageinfo = document.getElementById("pageinfo");
+  pageinfo.textContent = `Page ${j.page} — showing ${j.rows.length} rows — total ${j.total}`;
+  document.getElementById("stats").textContent = "";
+}
+
+function escapeHtml(s){ return s ? s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;') : ""; }
+
+async function exportCSV(){
+  const params = currentFilters();
+  const url = "/api/export?"+params.toString();
+  // simply navigate to download
+  window.location = url;
+}
+
+// initial
+fetchAndRender();
+</script>
+</body>
+</html> -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Face Attendance Dashboard</title>
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<div class="navbar">
+    <h1>Face Attendance Dashboard</h1>
+</div>
+
+<div class="filters">
+    <input type="text" id="searchName" placeholder="Search by name">
+    <input type="date" id="searchDate">
+    <button onclick="loadAttendance(1)">Search</button>
+    <button onclick="resetFilters()">Reset</button>
+    <form action="/reset_attendance" method="POST">
+    <button type="submit" class="btn btn-danger">Reset Attendance</button>
+    </form>
+
+</div>
+
+<div id="tableContainer">
+    <table id="attendanceTable">
+        <thead>
+            <tr>
+                <th>ID</th>
+                <th>Name</th>
+                <th>Date</th>
+                <th>Time</th>
+                <th>Status</th>
+                <th>Image</th>
+            </tr>
+        </thead>
+        <tbody></tbody>
+    </table>
+</div>
+
+<div class="pagination">
+    <button id="prevBtn" onclick="changePage(-1)">Prev</button>
+    <span id="pageInfo"></span>
+    <button id="nextBtn" onclick="changePage(1)">Next</button>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>
