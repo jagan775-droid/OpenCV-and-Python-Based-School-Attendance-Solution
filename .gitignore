@@ -1,7 +1,7 @@
-venv/
+Untitled-1.html
+camera_test.py
 __pycache__/
-*.db
-*.db-shm
-*.db-wal
+*.pyc
 attendance_images/
-*.csv
+*.db
+.env

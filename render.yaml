@@ -1,0 +1,7 @@
+services:
+  - type: web
+    name: attendance-api
+    env: python
+    buildCommand: "pip install -r web_ui/requirements.txt"
+    startCommand: "gunicorn app:app"
+    rootDir: web_ui

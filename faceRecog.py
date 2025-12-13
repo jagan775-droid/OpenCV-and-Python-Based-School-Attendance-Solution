@@ -1,14 +1,11 @@
 #!/usr/bin/env python3
 """
-faceRecog.py - improved version
-
-Key improvements:
- - attendance cropped images saved reliably into attendance_images/
- - DB & CSV store the image filename (basename) so the web UI can serve it
- - Camera-based proximity: wake/sleep display using face detection + motion
- - Screen stays awake for SCREEN_ON_DURATION seconds after detection
- - Photo saved once/day per person; CSV logged once per hour per person
- - Robust error handling and diagnostic prints
+faceRecog.py - patched to:
+ - DB attendance: once per day per person (unchanged)
+ - CSV attendance: once per run per person (no repeated writes every second)
+ - Photo saved: once per run per person into attendance_images/
+ - Web UI friendly: DB and CSV store only the basename of the saved image
+ - Keeps screen wake/sleep behavior and robust error handling
 """
 
 import os
@@ -17,67 +14,53 @@ import json
 import uuid
 import csv
 import sqlite3
+import sys
+import signal
 from datetime import datetime
 from PIL import Image
 import numpy as np
 import cv2
 import ctypes
 import face_recognition
-import signal
-import sys
 
 # -------------------- CONFIGURATION --------------------
 IMAGES_PATH = "images"
 DATABASE_FILE = "face_recognition.db"
 CSV_FILE = "attendance.csv"
 ATTENDANCE_IMAGE_DIR = "attendance_images"
-STATE_FILE = "rate_state.json"       # stores last csv photo times
 
 NO_FACE_SCREEN_SLEEP_TIME = 60       # seconds before turning screen off
-SCREEN_ON_DURATION = 8               # seconds to keep screen on after a detection
+SCREEN_ON_DURATION = 8              # seconds to keep screen on after a detection
 FRAME_RESIZE_FACTOR = 0.25
 WINDOW_NAME = "Face Recognition PRO"
 FACE_MATCH_THRESHOLD = 0.6
-CSV_HOURLY_COOLDOWN = 3600           # seconds (1 hour)
-MOTION_DETECTION_THRESHOLD = 3000    # tuned: number of changed pixels to consider 'nearby motion'
 
-# -------------------- STATE & RATE LIMITERS --------------------
+# -------------------- STATE --------------------
+# This run's id — used to ensure we only write CSV/save photo once per run per person
+RUN_ID = uuid.uuid4().hex
+# In-memory trackers for this run (not persisted)
+csv_logged_in_run = set()     # names that have been CSV-logged in this run
+photo_saved_in_run = set()    # names whose photo has been saved in this run
+
+# A small persistent per-person state file (keeps historical info if you want)
+STATE_FILE = "rate_state.json"
 def load_state():
     try:
         if os.path.exists(STATE_FILE):
             with open(STATE_FILE, "r", encoding="utf-8") as f:
                 return json.load(f)
-    except Exception as e:
-        print(f"[WARN] load_state failed: {e}")
+    except Exception:
+        pass
     return {}
 
 def save_state(state):
     try:
         with open(STATE_FILE, "w", encoding="utf-8") as f:
             json.dump(state, f, indent=2)
-    except Exception as e:
-        print(f"[WARN] save_state failed: {e}")
+    except Exception:
+        pass
 
 state = load_state()
-
-def should_save_photo(name):
-    return not bool(state.get(name, {}).get("photo_saved_once", False))
-
-def save_photo_state(name, filename):
-    state.setdefault(name, {})
-    state[name]["photo_saved_once"] = True
-    state[name]["photo_saved_path"] = filename
-    save_state(state)
-
-def should_write_csv(name):
-    now = time.time()
-    last = float(state.get(name, {}).get("last_csv_ts", 0) or 0)
-    return (now - last) >= CSV_HOURLY_COOLDOWN
-
-def save_csv_state(name):
-    state.setdefault(name, {})
-    state[name]["last_csv_ts"] = str(time.time())
-    save_state(state)
 
 # -------------------- FILESYSTEM / DB SETUP --------------------
 def ensure_csv():
@@ -154,8 +137,7 @@ def save_cropped_face(frame, box, name):
         filepath = os.path.join(ATTENDANCE_IMAGE_DIR, filename)
         ok = cv2.imwrite(filepath, face_img)
         if ok:
-            # store only basename (so web UI can request /images/<basename>)
-            return filename
+            return filename  # store basename only
         else:
             print(f"[ERROR] cv2.imwrite returned False for {filepath}")
             return None
@@ -180,7 +162,12 @@ def db_mark_once_per_day(name, image_filename):
     except Exception as e:
         print(f"[ERROR] db_mark_once_per_day: {e}")
 
-def csv_log_name(name, image_filename):
+def csv_log_once_per_run(name, image_filename):
+    """
+    Log a single CSV row for 'name' once per script run.
+    """
+    if name in csv_logged_in_run:
+        return False
     try:
         next_id = 1
         if os.path.exists(CSV_FILE):
@@ -196,9 +183,12 @@ def csv_log_name(name, image_filename):
         now_t = datetime.now().strftime("%H:%M:%S")
         with open(CSV_FILE, "a", newline="", encoding="utf-8") as f:
             csv.writer(f).writerow([next_id, name, now_d, now_t, image_filename or ""])
-        print(f"[CSV] Logged {name} at {now_t}")
+        csv_logged_in_run.add(name)
+        print(f"[CSV] (run) Logged {name} at {now_t}")
+        return True
     except Exception as e:
-        print(f"[ERROR] csv_log_name: {e}")
+        print(f"[ERROR] csv_log_once_per_run: {e}")
+        return False
 
 # -------------------- DISPLAY (Windows) --------------------
 def turn_screen_off():
@@ -240,9 +230,37 @@ def draw_fps(img, fps):
     except Exception:
         pass
 
+# -------------------- SIGNAL / CLEANUP --------------------
+cap = None
+def cleanup_and_exit(code=0):
+    global cap
+    try:
+        if cap is not None:
+            cap.release()
+    except Exception:
+        pass
+    try:
+        cv2.destroyAllWindows()
+    except Exception:
+        pass
+    # persist minimal state if desired
+    try:
+        save_state(state)
+    except Exception:
+        pass
+    print("[INFO] Exiting.")
+    sys.exit(code)
+
+def sigint_handler(sig, frame):
+    print("\n[INFO] SIGINT -> exiting")
+    cleanup_and_exit(0)
+
+signal.signal(signal.SIGINT, sigint_handler)
+
 # -------------------- MAIN LOOP --------------------
 def main():
-    print("[INFO] Starting face recognition (PRO).")
+    global cap
+    print("[INFO] Starting faceRecog (single-run CSV/photo behavior).")
     ensure_csv()
     ensure_image_dir()
     init_db()
@@ -271,21 +289,22 @@ def main():
     else:
         print(f"[WARN] images folder missing: {IMAGES_PATH}")
 
-    print(f"[INFO] {len(known_encodings)} known faces ready.")
+    print(f"[INFO] {len(known_encodings)} known faces ready. RUN_ID={RUN_ID[:8]}")
 
-    # camera open
+    # open camera
     cap = cv2.VideoCapture(0)
     if not cap.isOpened():
         print("[ERROR] Cannot open camera.")
-        sys.exit(1)
+        cleanup_and_exit(1)
 
     prev_time = time.time()
     last_face_time = time.time()
     screen_sleeping = False
     last_proximity_time = 0
 
-    # motion detection buffer: use a blurred grayscale previous frame
+    # simple motion detection buffer
     prev_gray = None
+    MOTION_DETECTION_THRESHOLD = 3000
 
     try:
         while True:
@@ -299,14 +318,14 @@ def main():
             fps = 1.0/dt if dt > 1e-6 else 0.0
             prev_time = now
 
-            # small frame for detection (speed)
+            # small frame for detection
             try:
                 small = cv2.resize(frame, (0,0), fx=FRAME_RESIZE_FACTOR, fy=FRAME_RESIZE_FACTOR)
                 rgb_small = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
             except Exception:
                 rgb_small = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
 
-            # face locations + encodings (safe)
+            # face detection
             try:
                 locations = face_recognition.face_locations(rgb_small)
             except Exception as e:
@@ -319,16 +338,16 @@ def main():
                 encs = []
                 print(f"[WARN] face_encodings failed: {e}")
 
-            # simple motion detection on full frame as proximity supplement
+            # motion detection (optional)
             motion_detected = False
             try:
                 gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                gray_blur = cv2.GaussianBlur(gray, (21,21), 0)
+                gray_blur = cv2.GaussianBlur(gray, (21, 21), 0)
                 if prev_gray is None:
                     prev_gray = gray_blur
                 diff = cv2.absdiff(prev_gray, gray_blur)
                 _, thresh = cv2.threshold(diff, 25, 255, cv2.THRESH_BINARY)
-                motion_score = int(np.sum(thresh) / 255)  # number of changed pixels
+                motion_score = int(np.sum(thresh) / 255)
                 prev_gray = gray_blur
                 if motion_score > MOTION_DETECTION_THRESHOLD:
                     motion_detected = True
@@ -346,9 +365,8 @@ def main():
                     screen_sleeping = False
                     print("[INFO] Screen awakened by proximity.")
 
-            # process each detected face
+            # process detections
             for enc, loc in zip(encs, locations):
-                # default unknown
                 name = "Unknown"
                 if known_encodings:
                     try:
@@ -361,7 +379,7 @@ def main():
                         print(f"[WARN] face_distance error: {e}")
                         name = "Unknown"
 
-                # convert loc (top,right,bottom,left) from small frame to full frame
+                # scale to full frame
                 t, r, b, l = loc
                 scale = 1.0 / FRAME_RESIZE_FACTOR
                 top = int(round(t * scale))
@@ -374,36 +392,35 @@ def main():
                 draw_label(frame, left, max(top, 24), name, color=color)
 
                 if name != "Unknown":
+                    # Save photo once per run per person
                     saved_filename = None
-                    # save photo once per day (if allowed)
-                    try:
-                        if should_save_photo(name):
+                    if name not in photo_saved_in_run:
+                        try:
                             saved_filename = save_cropped_face(frame, (top, right, bottom, left), name)
                             if saved_filename:
-                                save_photo_state(name, saved_filename)
-                                print(f"[FS] Saved: {saved_filename}")
+                                photo_saved_in_run.add(name)
+                                print(f"[FS] Saved photo for {name}: {saved_filename}")
                             else:
                                 print("[WARN] save_cropped_face returned None")
-                        else:
-                            saved_filename = state.get(name, {}).get("photo_saved_path")
-                    except Exception as e:
-                        print(f"[WARN] Photo saving error: {e}")
+                        except Exception as e:
+                            print(f"[WARN] Photo save error: {e}")
+                    else:
+                        # pick last saved filename from state if exists (not required)
+                        saved_filename = state.get(name, {}).get("photo_saved_path")
 
-                    # CSV log once per hour
+                    # CSV: once per run per person
                     try:
-                        if should_write_csv(name):
-                            csv_log_name(name, saved_filename)
-                            save_csv_state(name)
+                        csv_written = csv_log_once_per_run(name, saved_filename)
                     except Exception as e:
-                        print(f"[WARN] CSV logging failed: {e}")
+                        print(f"[WARN] CSV log error: {e}")
 
-                    # DB mark once per day
+                    # DB: once per day per person
                     try:
                         db_mark_once_per_day(name, saved_filename)
                     except Exception as e:
                         print(f"[WARN] DB mark failed: {e}")
 
-            # If no face and no proximity for long -> turn screen off
+            # auto-turn screen off if no proximity for a while
             if (not screen_sleeping) and ((time.time() - last_proximity_time) > SCREEN_ON_DURATION) and ((time.time() - last_face_time) > NO_FACE_SCREEN_SLEEP_TIME):
                 try:
                     turn_screen_off()
@@ -414,7 +431,7 @@ def main():
             # overlay fps
             draw_fps(frame, fps)
 
-            # show the frame
+            # show frame
             cv2.imshow(WINDOW_NAME, frame)
             if cv2.waitKey(1) & 0xFF == ord("q"):
                 print("[INFO] 'q' pressed - exit")
@@ -425,6 +442,7 @@ def main():
     except Exception as e:
         print(f"[ERROR] Main loop exception: {e}")
     finally:
+        # Save state (optional)
         try:
             save_state(state)
         except Exception:
